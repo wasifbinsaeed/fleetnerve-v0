@@ -38,6 +38,7 @@
     'description'
   ];
   const requiredFields = ['wonum', 'asset_tag'];
+  const v0UploadedBy = 'admin@fleetnerve.local';
 
   let step = 1;
   let file: File | null = null;
@@ -149,7 +150,7 @@
     committing = true;
     statusStep = 'uploading';
     try {
-      lastCommit = await commitIngest(preview.raw_id, mapping, selectedType);
+      lastCommit = await commitIngest(preview.raw_id, mapping, selectedType, v0UploadedBy);
       const { upload_id } = lastCommit;
       startPolling(upload_id, lastCommit);
     } catch (err) {

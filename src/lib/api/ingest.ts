@@ -72,7 +72,7 @@ export async function previewIngest(file: File, signal?: AbortSignal) {
   return response.json() as Promise<PreviewResponse>;
 }
 
-export async function commitIngest(rawId: string, mapping: Record<string, string>, datasetType: DatasetType) {
+export async function commitIngest(rawId: string, mapping: Record<string, string>, datasetType: DatasetType, uploadedBy: string) {
   const response = await fetch('/api/ingest/commit', {
     method: 'POST',
     headers: {
@@ -82,7 +82,8 @@ export async function commitIngest(rawId: string, mapping: Record<string, string
     body: JSON.stringify({
       raw_id: rawId,
       mapping,
-      dataset_type: datasetType
+      dataset_type: datasetType,
+      uploaded_by: uploadedBy
     })
   });
 
