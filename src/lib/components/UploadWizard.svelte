@@ -56,8 +56,7 @@
   $: detectedTypeLabel = selectedType ? availableTypes.find((item) => item.value === selectedType)?.label ?? selectedType : 'Unknown';
   $: canNextFromStep1 = Boolean(file && selectedType && preview?.raw_id);
   $: unmappedRequired = requiredFields.filter((field) => !Object.values(mapping).includes(field));
-  $: canNextFromStep2 = mode === 'reference' || unmappedRequired.length === 0;
-  $: isFixedSchema = mode === 'reference';
+  $: canNextFromStep2 = unmappedRequired.length === 0;
 
   function noticeFor(type: DatasetType | '') {
     if (type === 'work_order') {
@@ -66,8 +65,8 @@
     if (type === 'fracas') {
       return 'This upload will add new FRACAS records and update existing ones when a WONUM match is found. Existing records without a match are unchanged.';
     }
-    if (type === 'asset_hierarchy') return 'This upload will refresh Asset Hierarchy reference data using the fixed schema.';
-    if (type === 'failure_codes') return 'This upload will refresh Failure Codes reference data using the fixed schema.';
+    if (type === 'asset_hierarchy') return 'This upload will create a new Asset Hierarchy reference version. Previous versions are retained.';
+    if (type === 'failure_codes') return 'This upload will create a new Failure Codes reference version. Previous versions are retained.';
     return '';
   }
 
@@ -235,9 +234,9 @@
         class="rounded-md bg-emerald-700 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300"
         disabled={!canNextFromStep1 || viewAs}
         title={viewAs ? 'Write actions disabled in View-As mode' : undefined}
-        onclick={() => (step = isFixedSchema ? 3 : 2)}
+        onclick={() => (step = 2)}
       >
-        {isFixedSchema ? 'Next - validate' : 'Next - review mapping'}
+        Next - review mapping
       </button>
     </div>
   {:else if step === 2}

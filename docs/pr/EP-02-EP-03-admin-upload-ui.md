@@ -6,7 +6,7 @@ Builds the V0 Admin upload experience in SvelteKit:
 
 - Admin navigation routes for Upload Data, Reference Data, Users, Audit, and Settings.
 - Upload Data wizard with file selection, backend preview, column mapping, validation preview, commit, and multi-phase progress.
-- Reference Data upload flow for fixed-schema Asset Hierarchy and Failure Codes.
+- Reference Data upload flow for Asset Hierarchy and Failure Codes with the same 3-step mapping wizard.
 - Recent activity strip wired to the Admin activity endpoint.
 - Role guard, View-As write disablement, route-transition skeletons, async error states, and success toasts.
 
@@ -59,9 +59,10 @@ Builds the V0 Admin upload experience in SvelteKit:
 - Story 4 / AC6: Back returns to Step 1 without losing file selection, preview, mapping, or `raw_id`.
 
 - Story 5 / AC1: `/admin/reference-data` supports Asset Hierarchy and Failure Codes uploads only.
-- Story 5 / AC2: reference uploads bypass the column mapping step.
+- Story 5 / AC2: reference uploads use the full 3-step wizard, including the reused column mapping step.
 - Story 5 / AC3: reference uploads use the same validation preview pattern as Upload Data.
 - Story 5 / AC4: current reference data status cards show last uploaded date, row count, and version when available.
+- Story 5 / AC5: reference validation preview shows versioned replace copy: “This will create version X. Previous version retained. Last 5 versions kept.”
 
 - Story 6 / AC1: recent activity strip loads from `GET /api/admin/recent-activity?limit=6`.
 - Story 6 / AC2: strip renders no more than 6 newest-first events.

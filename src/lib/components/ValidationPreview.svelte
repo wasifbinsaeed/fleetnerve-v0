@@ -7,7 +7,7 @@
   export let commitDisabled = false;
   export let viewAs = false;
   export let committing = false;
-  export let lastCommit: { row_count: number; rejected_count: number } | null = null;
+  export let lastCommit: { row_count: number; rejected_count: number; dataset_version?: string } | null = null;
 
   let showRejected = false;
   let showWarnings = true;
@@ -21,6 +21,8 @@
   $: warnings = warningRows.length;
   $: previousRows = 0;
   $: netRows = accepted - previousRows;
+  $: isReferenceData = datasetType === 'asset_hierarchy' || datasetType === 'failure_codes';
+  $: versionLabel = lastCommit?.dataset_version ?? 'X';
 </script>
 
 <section class="space-y-4">
@@ -33,7 +35,11 @@
     </p>
   </div>
 
-  {#if datasetType === 'work_order'}
+  {#if isReferenceData}
+    <div class="rounded-lg border border-slate-200 bg-white p-5 text-sm text-slate-700 shadow-sm">
+      This will create version {versionLabel}. Previous version retained. Last 5 versions kept.
+    </div>
+  {:else if datasetType === 'work_order'}
     <div class="rounded-lg border border-slate-200 bg-white p-5 text-sm text-slate-700 shadow-sm">
       Previous upload: {previousRows} rows -> New upload: {accepted} rows. Net: {netRows >= 0 ? '+' : ''}{netRows}
     </div>
