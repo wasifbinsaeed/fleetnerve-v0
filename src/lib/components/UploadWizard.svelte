@@ -43,6 +43,7 @@
   let step = 1;
   let file: File | null = null;
   let preview: PreviewResponse | null = null;
+  let rawId = '';
   let selectedType: DatasetType | '' = '';
   let mapping: Record<string, string> = {};
   let error = '';
@@ -55,7 +56,7 @@
 
   $: availableTypes = mode === 'reference' ? referenceTypes : primaryTypes;
   $: detectedTypeLabel = selectedType ? availableTypes.find((item) => item.value === selectedType)?.label ?? selectedType : 'Unknown';
-  $: canNextFromStep1 = Boolean(file && selectedType && preview?.raw_id);
+  $: canNextFromStep1 = Boolean(file && selectedType && rawId);
   $: unmappedRequired = requiredFields.filter((field) => !Object.values(mapping).includes(field));
   $: canNextFromStep2 = unmappedRequired.length === 0;
 
@@ -82,6 +83,7 @@
     error = '';
     blockedMessage = '';
     preview = null;
+    rawId = '';
     mapping = {};
     lastCommit = null;
     step = 1;
@@ -97,9 +99,11 @@
 
     previewing = true;
     try {
-      preview = await previewIngest(file);
-      selectedType = availableTypes.some((type) => type.value === preview?.detected_type) ? preview.detected_type : availableTypes[0].value;
-      mapping = { ...preview.detected_mapping };
+      const nextPreview = await previewIngest(file, v0UploadedBy);
+      preview = nextPreview;
+      rawId = nextPreview.raw_id;
+      selectedType = availableTypes.some((type) => type.value === nextPreview.detected_type) ? nextPreview.detected_type : availableTypes[0].value;
+      mapping = { ...nextPreview.detected_mapping };
     } catch (err) {
       error = err instanceof Error ? err.message : 'File preview failed.';
     } finally {
@@ -144,13 +148,13 @@
   }
 
   async function commit() {
-    if (!preview?.raw_id || !selectedType || viewAs) return;
+    if (!rawId || !selectedType || viewAs) return;
     error = '';
     blockedMessage = '';
     committing = true;
     statusStep = 'uploading';
     try {
-      lastCommit = await commitIngest(preview.raw_id, mapping, selectedType, v0UploadedBy);
+      lastCommit = await commitIngest(rawId, mapping, selectedType, v0UploadedBy);
       const { upload_id } = lastCommit;
       startPolling(upload_id, lastCommit);
     } catch (err) {

@@ -53,9 +53,10 @@ function detailFrom(body: unknown) {
   return null;
 }
 
-export async function previewIngest(file: File, signal?: AbortSignal) {
+export async function previewIngest(file: File, uploadedBy: string, signal?: AbortSignal) {
   const body = new FormData();
   body.append('file', file);
+  body.append('uploaded_by', uploadedBy);
 
   const response = await fetch('/api/ingest/preview', {
     method: 'POST',
