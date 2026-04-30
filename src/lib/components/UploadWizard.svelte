@@ -77,6 +77,25 @@
     return `${(size / (1024 * 1024)).toFixed(1)} MB`;
   }
 
+  function normalizeDetectedType(detectedType: string): DatasetType | '' {
+    if (detectedType === 'asset') return 'asset_hierarchy';
+    if (detectedType === 'failure_code') return 'failure_codes';
+    if (
+      detectedType === 'work_order' ||
+      detectedType === 'fracas' ||
+      detectedType === 'asset_hierarchy' ||
+      detectedType === 'failure_codes'
+    ) {
+      return detectedType;
+    }
+    return '';
+  }
+
+  function suggestedTypeFromPreview(nextPreview: PreviewResponse): DatasetType {
+    const normalized = normalizeDetectedType(nextPreview.detected_type);
+    return normalized && availableTypes.some((type) => type.value === normalized) ? normalized : availableTypes[0].value;
+  }
+
   async function handleFileSelect(event: CustomEvent<File>) {
     if (viewAs) return;
     file = event.detail;
@@ -98,17 +117,20 @@
     }
 
     previewing = true;
+    let nextPreview: PreviewResponse;
     try {
-      const nextPreview = await previewIngest(file, v0UploadedBy);
-      preview = nextPreview;
-      rawId = nextPreview.raw_id;
-      selectedType = availableTypes.some((type) => type.value === nextPreview.detected_type) ? nextPreview.detected_type : availableTypes[0].value;
-      mapping = { ...nextPreview.detected_mapping };
+      nextPreview = await previewIngest(file, v0UploadedBy);
     } catch (err) {
       error = err instanceof Error ? err.message : 'File preview failed.';
-    } finally {
       previewing = false;
+      return;
     }
+
+    preview = nextPreview;
+    rawId = nextPreview.raw_id;
+    selectedType = suggestedTypeFromPreview(nextPreview);
+    mapping = { ...nextPreview.detected_mapping };
+    previewing = false;
   }
 
   function confidenceFor(column: string) {

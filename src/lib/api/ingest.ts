@@ -3,7 +3,7 @@ export type DatasetType = 'work_order' | 'fracas' | 'asset_hierarchy' | 'failure
 export type PreviewResponse = {
   detected_columns: string[];
   sample_rows: Record<string, unknown>[];
-  detected_type: DatasetType;
+  detected_type: string;
   detected_mapping: Record<string, string>;
   unmapped_headers: string[];
   raw_id: string;
