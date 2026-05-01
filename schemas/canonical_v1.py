@@ -122,6 +122,10 @@ class Asset(CanonicalModel):
     location: Optional[str] = Field(
         None, description="Station, line segment, or depot. May be missing."
     )
+    line: Optional[str] = Field(
+        None,
+        description="Line / route identifier (e.g., L1, L2). Used for per-line RAMS metric grouping.",
+    )
     asset_class: AssetClass = Field(
         ..., description="FIELD or OCC. Drives operating hours rule."
     )

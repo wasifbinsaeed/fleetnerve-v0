@@ -31,7 +31,7 @@ import logging
 import threading
 import time
 import uuid
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -123,6 +123,28 @@ _status_table: dict = {}
 _status_aliases: dict = {}
 
 
+@dataclass(frozen=True)
+class _PreviewEntry:
+    """An in-flight preview's bookkeeping. Created by /preview, consumed by
+    /commit. Holds enough state to re-open the stored file and reattach
+    the audit chain at commit time.
+    """
+
+    raw_id: str
+    stored_path: Path
+    original_filename: str
+    uploaded_by: str
+    preview_ts: datetime
+
+
+# raw_id → _PreviewEntry. Bounded; oldest entries are evicted on overflow
+# so memory stays predictable across long-running processes. v0 hands this
+# in-process; production swaps in a Redis-backed store with TTL.
+_preview_index: "OrderedDict[str, _PreviewEntry]" = None  # type: ignore[assignment]
+_preview_lock = threading.Lock()
+_PREVIEW_INDEX_MAX = 1000
+
+
 class _RateLimiter:
     """Sliding-window rate limiter, in-memory, thread-safe.
 
@@ -170,7 +192,7 @@ _rate_limiter: Optional[_RateLimiter] = None
 def configure_ingestion(cfg: IngestionConfig) -> None:
     """Bind the ingestion configuration. Call once at app startup."""
 
-    global _config, _activity, _rate_limiter
+    global _config, _activity, _rate_limiter, _preview_index
     _config = cfg
     with _activity_lock:
         _activity = deque(_activity, maxlen=cfg.activity_history)
@@ -178,6 +200,24 @@ def configure_ingestion(cfg: IngestionConfig) -> None:
         limit=cfg.upload_rate_limit_per_hour,
         window_seconds=_RATE_WINDOW_SECONDS,
     )
+    with _preview_lock:
+        _preview_index = OrderedDict()
+
+
+def _record_preview(entry: _PreviewEntry) -> None:
+    with _preview_lock:
+        if _preview_index is None:
+            return
+        _preview_index[entry.raw_id] = entry
+        while len(_preview_index) > _PREVIEW_INDEX_MAX:
+            _preview_index.popitem(last=False)
+
+
+def _lookup_preview(raw_id: str) -> Optional[_PreviewEntry]:
+    with _preview_lock:
+        if _preview_index is None:
+            return None
+        return _preview_index.get(raw_id)
 
 
 def _get_config() -> IngestionConfig:
@@ -245,17 +285,46 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class CanonicalField(_Strict):
+    """One selectable canonical field for the mapping dropdown."""
+
+    name: str
+    required: bool
+    description: Optional[str] = None
+
+
 class PreviewResponse(_Strict):
     detected_columns: list
     sample_rows: list
     detected_type: PreviewEntityLiteral
     detected_mapping: dict
+    # Full catalogue of canonical fields available for the detected entity,
+    # so the frontend mapping UI can offer every target — including
+    # `cc_line` and `asset_desc` — as a dropdown option, not just the ones
+    # the auto-detector matched.
+    canonical_fields: list
     unmapped_headers: list
     raw_id: str
 
 
+class CommitRequest(_Strict):
+    """JSON body for ``POST /api/ingest/commit``.
+
+    The CSV itself is NOT re-uploaded at commit; the file already lives in
+    raw_store from ``/preview``. Commit references it by ``raw_id`` and
+    supplies the user-confirmed mapping plus the entity it should be
+    ingested as.
+    """
+
+    raw_id: str = Field(..., min_length=1, max_length=128)
+    mapping: dict
+    dataset_type: EntityLiteral
+    uploaded_by: str = Field(..., min_length=1, max_length=200)
+
+
 class CommitResponse(_Strict):
     upload_id: str
+    raw_id: str
     dataset_version: str
     status: Literal["READY"]
     row_count: int
@@ -288,6 +357,40 @@ class ActivityEntry(_Strict):
 
 
 _PREVIEW_SAMPLE_LIMIT = 10
+
+
+_CANONICAL_MODELS = {
+    "work_order": "WorkOrder",
+    "fracas": "FracasRecord",
+    "asset": "Asset",
+    "failure_code": "FailureCode",
+    "pm_schedule": "PMSchedule",
+}
+
+
+def _canonical_fields_for(entity: str) -> list:
+    """Return the full catalogue of canonical fields for an entity, in
+    "required first, then optional" order.
+
+    Sourced from the Pydantic model so the catalogue stays in lockstep
+    with ``schemas/canonical_v1.py`` — no parallel hand-maintained list.
+    """
+
+    from schemas import canonical_v1
+
+    model_cls = getattr(canonical_v1, _CANONICAL_MODELS[entity])
+    required: list = []
+    optional: list = []
+    for name, info in model_cls.model_fields.items():
+        bucket = required if info.is_required() else optional
+        bucket.append(
+            CanonicalField(
+                name=name,
+                required=info.is_required(),
+                description=info.description,
+            )
+        )
+    return required + optional
 
 
 def _detect_entity(headers: Iterable[str]) -> tuple:
@@ -424,11 +527,22 @@ def preview_upload(
 
     sample_rows = [r.data for r in result.rows[:_PREVIEW_SAMPLE_LIMIT]]
 
+    _record_preview(
+        _PreviewEntry(
+            raw_id=stored.raw_id,
+            stored_path=stored.stored_path,
+            original_filename=stored.original_filename,
+            uploaded_by=stored.uploaded_by,
+            preview_ts=stored.ingestion_timestamp,
+        )
+    )
+
     return PreviewResponse(
         detected_columns=headers,
         sample_rows=sample_rows,
         detected_type=detected_type,
         detected_mapping=result.mapping,
+        canonical_fields=_canonical_fields_for(detected_type),
         unmapped_headers=result.unmapped_headers,
         raw_id=stored.raw_id,
     )
@@ -444,43 +558,38 @@ def preview_upload(
     response_model=CommitResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def commit_upload(
-    request: Request,
-    file: UploadFile = File(..., description="CSV file to ingest"),
-    entity: EntityLiteral = Form(
-        ..., description="Canonical entity family"
-    ),
-    mapping: str = Form(
-        "{}",
-        description=(
-            "JSON object mapping source-column names to canonical field "
-            "names. Empty object falls back to alias auto-detection."
-        ),
-    ),
-    uploaded_by: str = Form(
-        ..., description="User identifier for audit trail (spec §7.4)"
-    ),
-) -> CommitResponse:
-    """Run the full pipeline: raw_store → adapter_mapper → normalizer →
-    parquet_writer → cold_recompute. Reject if rejection rate ≥ threshold.
+async def commit_upload(request: CommitRequest) -> CommitResponse:
+    """Commit a previously-previewed upload.
+
+    Looks up the file already stored by ``/preview`` (keyed by ``raw_id``),
+    applies the user-confirmed mapping, then runs:
+
+        adapter_mapper → normalizer → parquet_writer → cold_recompute.
+
+    No file body at this endpoint — the CSV stays where ``/preview`` put it.
+    Rejects if the row-rejection rate ≥ threshold (spec §1.9).
     """
 
-    _ensure_csv(file.filename)
     cfg = _get_config()
-    _check_upload_size(file, request, cfg.max_upload_bytes)
-    _check_rate_limit(uploaded_by, count_this_request=True)
+    _check_rate_limit(request.uploaded_by, count_this_request=True)
+
     upload_id = uuid.uuid4().hex
     started_at = datetime.now(timezone.utc)
+    entity = request.dataset_type
+    raw_id = request.raw_id
+    uploaded_by = request.uploaded_by
 
-    try:
-        override_mapping = json.loads(mapping) if mapping else {}
-        if not isinstance(override_mapping, dict):
-            raise ValueError("mapping must be a JSON object")
-    except (json.JSONDecodeError, ValueError) as exc:
+    # Resolve the preview reference. Not finding it is a client error —
+    # the frontend either skipped /preview or is replaying a stale id.
+    preview = _lookup_preview(raw_id)
+    if preview is None or not preview.stored_path.exists():
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Invalid mapping payload: {exc}",
-        ) from exc
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"raw_id {raw_id!r} not found. Re-run /api/ingest/preview "
+                f"and use the new raw_id."
+            ),
+        )
 
     _set_status(upload_id, "upload", 5)
     activity_entry = ActivityEntry(
@@ -493,39 +602,17 @@ def commit_upload(
     )
     _record_activity(activity_entry)
 
-    # ----- Stage 1: raw_store -----
-    store = RawStore(cfg.raw_store_root)
-    try:
-        stored = store.store(
-            file.file,
-            file_family=entity,
-            original_filename=file.filename or "upload.csv",
-            uploaded_by=uploaded_by,
-        )
-    except ValueError as exc:
-        _finalize_failure(upload_id, activity_entry, str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
-    except OSError as exc:
-        _finalize_failure(upload_id, activity_entry, str(exc))
-        logger.exception("commit: raw_store failed")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to persist upload: {exc}",
-        ) from exc
-
-    # Register raw_id → upload_id alias so legacy callers polling status
-    # with raw_id (per EP-02-EP-03 deviation note) continue to work.
-    _status_aliases[stored.raw_id] = upload_id
+    # Backward-compat alias: legacy clients still poll status with raw_id.
+    _status_aliases[raw_id] = upload_id
 
     _set_status(upload_id, "processing", 30)
 
     # ----- Stage 2: adapter_mapper -----
     try:
-        mapper = AdapterMapper(entity, override_mapping=override_mapping)
-        with store.open_text(stored) as fh:
+        mapper = AdapterMapper(entity, override_mapping=request.mapping)
+        with preview.stored_path.open(
+            "r", encoding="utf-8-sig", newline=""
+        ) as fh:
             mapping_result = mapper.map_csv(fh)
     except ValueError as exc:
         _finalize_failure(upload_id, activity_entry, str(exc))
@@ -538,6 +625,13 @@ def commit_upload(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"CSV decode error: {exc}",
+        ) from exc
+    except OSError as exc:
+        _finalize_failure(upload_id, activity_entry, str(exc))
+        logger.exception("commit: failed to re-open preview file")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to re-open preview file: {exc}",
         ) from exc
 
     # ----- Stage 3: normalizer -----
@@ -556,8 +650,8 @@ def commit_upload(
             n_result.persist_rejections(
                 cfg.parquet_root,
                 dataset_version=f"rejected-{upload_id}",
-                raw_id=stored.raw_id,
-                source_filename=stored.original_filename,
+                raw_id=raw_id,
+                source_filename=preview.original_filename,
             )
         except Exception:
             logger.exception("commit: failed to persist rejection log")
@@ -600,8 +694,8 @@ def commit_upload(
         n_result.persist_rejections(
             cfg.parquet_root,
             dataset_version=dataset_version,
-            raw_id=stored.raw_id,
-            source_filename=stored.original_filename,
+            raw_id=raw_id,
+            source_filename=preview.original_filename,
         )
     except Exception:
         logger.exception("commit: failed to persist rejection log")
@@ -655,6 +749,7 @@ def commit_upload(
     try:
         return CommitResponse(
             upload_id=upload_id,
+            raw_id=raw_id,
             dataset_version=dataset_version,
             status="READY",
             row_count=row_count,
@@ -782,6 +877,8 @@ __all__ = [
     "configure_ingestion",
     "IngestionConfig",
     "PreviewResponse",
+    "CanonicalField",
+    "CommitRequest",
     "CommitResponse",
     "StatusResponse",
     "ActivityEntry",

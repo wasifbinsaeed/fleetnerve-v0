@@ -149,6 +149,7 @@ _ASSET_ALIASES: Mapping[str, tuple[str, ...]] = {
     "subsystem": ("SUBSYSTEM", "Subsystem"),
     "equipment_parent": ("EQUIPMENTPARENT", "Equipment Parent", "Parent"),
     "location": ("LOCATION", "Location"),
+    "line": ("LINE", "Line", "CCLINE", "Route"),
     "asset_class": ("ASSETCLASS", "Asset Class", "Class"),
     "is_rotatable": ("ISROTATABLE", "Is Rotatable", "Rotatable"),
     "install_date": ("INSTALLDATE", "Install Date"),
