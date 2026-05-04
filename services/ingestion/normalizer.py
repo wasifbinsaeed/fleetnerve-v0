@@ -43,6 +43,7 @@ from schemas.canonical_v1 import (
     FracasRecord,
     PMSchedule,
     SCHEMA_VERSION,
+    SystemMapping,
     WorkOrder,
 )
 from services.ingestion.adapter_mapper import MappedRow
@@ -295,6 +296,7 @@ class Normalizer:
         "asset": Asset,
         "failure_code": FailureCode,
         "pm_schedule": PMSchedule,
+        "system_mapping": SystemMapping,
     }
 
     def __init__(self, file_family: str) -> None:

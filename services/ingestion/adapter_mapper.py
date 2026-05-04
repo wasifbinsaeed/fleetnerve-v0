@@ -175,6 +175,16 @@ _PM_SCHEDULE_ALIASES: Mapping[str, tuple[str, ...]] = {
     "job_plan_reference": ("JOBPLANREFERENCE", "Job Plan Reference", "Job Plan"),
 }
 
+# OR-001 / ADR-005 D-5 / EP-02-US-019. Maps (PERSONGROUP, OWNERGROUP) to a
+# canonical System grouping. Source columns mirror the Maximo names plus
+# common analyst variants ("PG"/"OG" shorthand, "System" alone).
+_SYSTEM_MAPPING_ALIASES: Mapping[str, tuple[str, ...]] = {
+    "person_group": ("PERSONGROUP", "Person Group", "PG"),
+    "owner_group": ("OWNERGROUP", "Owner Group", "OG"),
+    "system_code": ("SYSTEM_CODE", "System Code", "SYSTEM", "System"),
+    "system_label": ("SYSTEM_LABEL", "System Label", "Label"),
+}
+
 
 _FAMILY_ALIASES: Mapping[str, Mapping[str, tuple[str, ...]]] = {
     "work_order": _WO_ALIASES,
@@ -182,6 +192,7 @@ _FAMILY_ALIASES: Mapping[str, Mapping[str, tuple[str, ...]]] = {
     "asset": _ASSET_ALIASES,
     "failure_code": _FAILURE_CODE_ALIASES,
     "pm_schedule": _PM_SCHEDULE_ALIASES,
+    "system_mapping": _SYSTEM_MAPPING_ALIASES,
 }
 
 _FAMILY_AUTO_IGNORED: Mapping[str, frozenset] = {

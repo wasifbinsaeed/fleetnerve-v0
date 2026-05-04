@@ -42,6 +42,7 @@ from schemas.canonical_v1 import (
     FracasRecord,
     PMSchedule,
     SCHEMA_VERSION,
+    SystemMapping,
     WorkOrder,
 )
 
@@ -54,6 +55,7 @@ _ENTITY_DIRS = {
     Asset: "asset",
     FailureCode: "failure_code",
     PMSchedule: "pm_schedule",
+    SystemMapping: "system_mapping",
 }
 
 _TIME_PARTITIONED = {WorkOrder, FracasRecord}

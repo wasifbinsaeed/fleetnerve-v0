@@ -47,6 +47,7 @@ from schemas.canonical_v1 import (
     FracasRecord,
     PMSchedule,
     SCHEMA_VERSION,
+    SystemMapping,
     WorkOrder,
 )
 
@@ -59,6 +60,7 @@ _ENTITY_MODELS = {
     "asset": Asset,
     "failure_code": FailureCode,
     "pm_schedule": PMSchedule,
+    "system_mapping": SystemMapping,
 }
 
 

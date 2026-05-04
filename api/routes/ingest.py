@@ -76,11 +76,28 @@ router = APIRouter(prefix="/api", tags=["ingestion"])
 # ---------------------------------------------------------------------------
 
 
-_ENTITIES = ("work_order", "fracas", "asset", "failure_code", "pm_schedule")
+_ENTITIES = (
+    "work_order", "fracas", "asset",
+    "failure_code", "pm_schedule", "system_mapping",
+)
 EntityLiteral = Literal[
-    "work_order", "fracas", "asset", "failure_code", "pm_schedule"
+    "work_order", "fracas", "asset",
+    "failure_code", "pm_schedule", "system_mapping",
 ]
 PreviewEntityLiteral = Literal["work_order", "fracas", "asset"]
+
+# EP-02-US-019: reference-data entities require an all-or-nothing commit
+# (per OR-001 / ADR-005 D-5: reference data must be perfect, no 10%
+# rejection threshold). Any rejection fails the entire upload. Composite
+# uniqueness is enforced separately, before write.
+_ZERO_REJECTION_ENTITIES: frozenset = frozenset({"system_mapping"})
+
+# EP-02-US-019: per-entity composite uniqueness keys. If a row's key
+# tuple appears more than once in a single upload, the upload is
+# rejected before any Parquet write.
+_COMPOSITE_UNIQUENESS_KEYS: dict = {
+    "system_mapping": ("person_group", "owner_group"),
+}
 
 
 _MB = 1024 * 1024
@@ -525,6 +542,7 @@ _CANONICAL_MODELS = {
     "asset": "Asset",
     "failure_code": "FailureCode",
     "pm_schedule": "PMSchedule",
+    "system_mapping": "SystemMapping",
 }
 
 
@@ -861,11 +879,18 @@ async def commit_upload(request: CommitRequest) -> CommitResponse:
     total_rows = n_result.total_rows
     rejected_count = n_result.rejected_rows
 
-    # spec §1.9 validation rule: ≥ threshold of rows rejected → reject upload
-    if total_rows == 0 or (
-        rejected_count / max(total_rows, 1) * 100.0
-        >= cfg.rejection_threshold_pct
-    ):
+    # spec §1.9 validation rule: ≥ threshold of rows rejected → reject upload.
+    # EP-02-US-019: reference-data entities require all-or-nothing — any
+    # rejection fails the upload (threshold effectively 0%).
+    is_zero_rejection_entity = entity in _ZERO_REJECTION_ENTITIES
+    threshold_pct = 0.0 if is_zero_rejection_entity else cfg.rejection_threshold_pct
+    fails_threshold = total_rows == 0 or (
+        is_zero_rejection_entity and rejected_count > 0
+    ) or (
+        not is_zero_rejection_entity and
+        rejected_count / max(total_rows, 1) * 100.0 >= threshold_pct
+    )
+    if fails_threshold:
         # Still persist the rejection log for audit even though we abort.
         try:
             n_result.persist_rejections(
@@ -877,14 +902,49 @@ async def commit_upload(request: CommitRequest) -> CommitResponse:
         except Exception:
             logger.exception("commit: failed to persist rejection log")
 
-        msg = (
-            f"Upload rejected: {rejected_count}/{total_rows} rows failed "
-            f"validation (threshold {cfg.rejection_threshold_pct}%)"
-        )
+        if is_zero_rejection_entity:
+            msg = (
+                f"Upload rejected: {rejected_count}/{total_rows} rows failed "
+                f"validation. Reference data ({entity}) requires "
+                f"all-or-nothing commit (per OR-001 / ADR-005 D-5)."
+            )
+        else:
+            msg = (
+                f"Upload rejected: {rejected_count}/{total_rows} rows failed "
+                f"validation (threshold {threshold_pct}%)"
+            )
         _finalize_failure(upload_id, activity_entry, msg)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=msg
         )
+
+    # EP-02-US-019: composite-uniqueness pre-check. For entities with a
+    # registered uniqueness key (currently system_mapping on
+    # person_group + owner_group), reject the entire upload if any tuple
+    # repeats. Pydantic only enforces per-row validation — cross-row
+    # uniqueness lives here.
+    composite_key = _COMPOSITE_UNIQUENESS_KEYS.get(entity)
+    if composite_key:
+        seen: dict = {}
+        duplicates: list = []
+        for record in n_result.records:
+            key_tuple = tuple(getattr(record, f) for f in composite_key)
+            if key_tuple in seen:
+                duplicates.append(key_tuple)
+            else:
+                seen[key_tuple] = True
+        if duplicates:
+            msg = (
+                f"Upload rejected: composite key "
+                f"{composite_key!r} duplicated for "
+                f"{len(duplicates)} pair(s) in upload "
+                f"(first: {duplicates[0]}). "
+                f"Reference data must have unique keys."
+            )
+            _finalize_failure(upload_id, activity_entry, msg)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=msg
+            )
 
     # ----- Stage 4: parquet_writer -----
     dataset_version = generate_dataset_version()

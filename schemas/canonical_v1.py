@@ -12,6 +12,11 @@ Defines the five canonical entities:
     - FracasRecord     (§1.4)
     - FailureCode      (§1.5)
     - PMSchedule       (§1.6)
+
+Plus the SystemMapping reference entity (EP-02-US-019, OR-001, ADR-005 D-5).
+SystemMapping is an additive reference type for query-time grouping of WOs by
+(PERSONGROUP, OWNERGROUP). Adding a nullable optional row-level entity is
+backward-compatible per ADR-004 §13 — no schema_version bump required.
 """
 
 from __future__ import annotations
@@ -378,6 +383,49 @@ class PMSchedule(CanonicalModel):
     )
 
 
+# ---------------------------------------------------------------------------
+# System Mapping (OR-001 / ADR-005 D-5 / EP-02-US-019)
+# ---------------------------------------------------------------------------
+
+
+class SystemMapping(CanonicalModel):
+    """SystemMapping reference entity.
+
+    Maps ``(PERSONGROUP, OWNERGROUP)`` pairs from Maximo to the FleetNerve
+    canonical system grouping per OR-001. Reference data, version-tracked
+    via the existing Parquet ``dataset_version=`` directory pattern (no
+    PostgreSQL — see ADR-005 D-5 + EP-02-US-019 revised brief).
+
+    Composite uniqueness on ``(person_group, owner_group)`` within a
+    single upload is enforced at ingestion time (not by Pydantic — which
+    is per-row only — but by the ingest commit handler before the
+    Parquet write).
+    """
+
+    person_group: str = Field(
+        ...,
+        description="Maximo PERSONGROUP value (the crew assigned to do the work).",
+    )
+    owner_group: str = Field(
+        ...,
+        description="Maximo OWNERGROUP value (the team owning the work order).",
+    )
+    system_code: str = Field(
+        ...,
+        description=(
+            "Canonical system grouping result, e.g. 'SIG', 'RST', "
+            "'MEP Hard'. Per OR-001 this is the analytical rollup key."
+        ),
+    )
+    system_label: Optional[str] = Field(
+        None,
+        description=(
+            "Optional human-readable label. Defaults to system_code at "
+            "display time when null."
+        ),
+    )
+
+
 __all__ = [
     "SCHEMA_VERSION",
     "CanonicalModel",
@@ -391,4 +439,5 @@ __all__ = [
     "FracasRecord",
     "FailureCode",
     "PMSchedule",
+    "SystemMapping",
 ]
