@@ -26,6 +26,7 @@ Wire-up:
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
 import threading
@@ -396,16 +397,28 @@ def _canonical_fields_for(entity: str) -> list:
 def _detect_entity(headers: Iterable[str]) -> tuple:
     """Pick the entity family whose alias table covers the most headers.
 
-    Returns (family, mapping, unmapped). Limited to the three primary
-    transactional/reference families exposed by the preview endpoint.
+    Returns (family, mapping, unmapped). Resilient to per-family
+    duplicate-canonical collisions: if one family's alias table maps two
+    distinct source headers to the same canonical (which is correct
+    defensive behavior in the mapper), that family scores 0 and detection
+    falls through to the next family — it does NOT crash detection.
+
+    Architectural invariant per DEF-001: no single family's collision can
+    take down the preview endpoint, regardless of which family is being
+    auditioned.
     """
 
     headers = list(headers)
     best: Optional[tuple] = None
     for family in ("work_order", "fracas", "asset"):
-        mapper = AdapterMapper(family)
-        mapping, unmapped = mapper.resolve_headers(headers)
-        score = len(mapping)
+        try:
+            mapper = AdapterMapper(family)
+            mapping, unmapped = mapper.resolve_headers(headers)
+            score = len(mapping)
+        except ValueError:
+            score = 0
+            mapping = {}
+            unmapped = list(headers)
         if best is None or score > best[0]:
             best = (score, family, mapping, unmapped)
     assert best is not None
@@ -500,30 +513,79 @@ def preview_upload(
             detail=f"Failed to persist upload: {exc}",
         ) from exc
 
-    # Read headers using a tiny non-mapping pass first, then re-map per
-    # detected entity. Cheap because adapter_mapper is header-only.
+    # Header-only probe (DEF-001): read field names with stdlib csv.reader
+    # — RFC 4180 compliant for quoted-comma fields — without going through
+    # any family's alias table. Family detection happens after, against
+    # ALL families, with per-family ValueError handled defensively.
     try:
         with store.open_text(stored) as fh:
-            probe = AdapterMapper("work_order").map_csv(fh)
+            reader = csv.reader(fh)
+            headers = next(reader, None)
+            first_data_row = next(reader, None)
     except UnicodeDecodeError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"CSV decode error: {exc}",
+            detail=(
+                f"File appears to use {exc.encoding} encoding. "
+                f"Please save as UTF-8 CSV."
+            ),
         ) from exc
-
-    headers = probe.detected_headers
-    if not headers:
+    except csv.Error as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="CSV has no header row",
+            detail=f"Unable to parse CSV: {exc}",
+        ) from exc
+
+    if not headers or all(not h.strip() for h in headers):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Header row not detected. Expected column names in row 1.",
+        )
+
+    # Spot-check field-count consistency on the first data row. If the
+    # first data row has a different count than the header, almost always
+    # the cause is unescaped commas in a free-text field (R3 §4).
+    if first_data_row is not None and len(first_data_row) != len(headers):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"File contains {len(headers)} columns but row 2 contains "
+                f"{len(first_data_row)}; check for unescaped commas in "
+                f"free-text fields."
+            ),
         )
 
     detected_type, mapping, unmapped = _detect_entity(headers)
 
-    # Re-map the rows under the detected family so sample_rows surfaces
-    # the canonical field names the frontend will work with.
-    with store.open_text(stored) as fh:
-        result = AdapterMapper(detected_type).map_csv(fh)
+    # Second pass: re-read with the detected family's alias table so
+    # sample_rows surface canonical field names. Specific errors for the
+    # most common parse failures; an opaque ValueError here would be a
+    # mapper bug, surfaced as 422 with the family in the message rather
+    # than a generic 500.
+    try:
+        with store.open_text(stored) as fh:
+            result = AdapterMapper(detected_type).map_csv(fh)
+    except UnicodeDecodeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"File appears to use {exc.encoding} encoding. "
+                f"Please save as UTF-8 CSV."
+            ),
+        ) from exc
+    except csv.Error as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unable to parse CSV: {exc}",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"Unable to map columns under detected family "
+                f"{detected_type!r}: {exc}"
+            ),
+        ) from exc
 
     sample_rows = [r.data for r in result.rows[:_PREVIEW_SAMPLE_LIMIT]]
 

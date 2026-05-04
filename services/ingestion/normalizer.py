@@ -51,6 +51,36 @@ _NULL_TOKENS: frozenset = frozenset({"", "null", "none", "n/a", "na", "-"})
 _TRUE_TOKENS: frozenset = frozenset({"true", "1", "yes", "y", "t"})
 _FALSE_TOKENS: frozenset = frozenset({"false", "0", "no", "n", "f"})
 
+# Maximo localized datetime: e.g. "Jan 1, 2026 2:00 AM", "Mar 28, 2026 9:00 AM".
+# Locale-independent regex parser — does not rely on %b under LC_TIME.
+import re as _re
+
+_MAXIMO_DT_RE = _re.compile(
+    r"^(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
+    r"(?P<day>\d{1,2}),\s+(?P<year>\d{4})\s+"
+    r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s+(?P<ampm>AM|PM)$"
+)
+_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+
+
+def _try_parse_maximo_datetime(value: str) -> Optional[datetime]:
+    m = _MAXIMO_DT_RE.match(value)
+    if m is None:
+        return None
+    hour = int(m["hour"]) % 12
+    if m["ampm"] == "PM":
+        hour += 12
+    return datetime(
+        year=int(m["year"]),
+        month=_MONTHS[m["mon"]],
+        day=int(m["day"]),
+        hour=hour,
+        minute=int(m["minute"]),
+    )
+
 
 @dataclass(frozen=True)
 class RejectedRow:
@@ -167,10 +197,21 @@ def _coerce_bool(value: str) -> bool:
 
 def _coerce_datetime(value: str) -> datetime:
     raw = value.strip()
-    # Tolerate trailing Z (UTC) which fromisoformat <3.11 doesn't accept.
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    return datetime.fromisoformat(raw)
+    # ISO 8601 first (cheapest, most common). Tolerate trailing Z (UTC)
+    # which datetime.fromisoformat() didn't accept before 3.11.
+    iso_candidate = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        return datetime.fromisoformat(iso_candidate)
+    except ValueError:
+        pass
+    # Maximo localised, e.g. "Jan 1, 2026 2:00 AM" (DEF-001 R2).
+    parsed = _try_parse_maximo_datetime(raw)
+    if parsed is not None:
+        return parsed
+    raise ValueError(
+        f"datetime value {value!r} is not ISO 8601 nor Maximo localised "
+        f"(e.g. 'Jan 1, 2026 2:00 AM')"
+    )
 
 
 def _coerce_date(value: str) -> date:
