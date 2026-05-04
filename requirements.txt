@@ -1,0 +1,10 @@
+# FleetNerve backend dependencies.
+# Lower-bound pins; CI should run `pip install -r requirements.txt` and
+# pin transitively via `pip freeze > requirements.lock` for releases.
+
+fastapi>=0.110
+uvicorn[standard]>=0.27
+pydantic>=2.6
+python-multipart>=0.0.9
+duckdb>=1.5
+pyarrow>=15.0
