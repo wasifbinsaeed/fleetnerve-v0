@@ -56,7 +56,26 @@ _VIEW_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 _TIME_PARTITIONED = frozenset({"work_order", "fracas"})
 
-_VALID_FAILURE_STATUSES = ("INPRG", "COMP", "CLOSE")
+# OR-009: cancellation set is configurable, NOT hardcoded. Default values
+# cover the three spellings observed in Maximo exports. Operators add new
+# spellings via AnalyticsQueryService(cancellation_set=...) without
+# changing code.
+_DEFAULT_CANCELLATION_SET: tuple = ("CAN", "CANCEL", "CANCELLED")
+
+# Statuses that count toward MTTR aggregates (OR-005).
+_MTTR_STATUS_SET: tuple = ("COMP", "CLOSE")
+
+
+def _cancellation_set_version(values: tuple) -> str:
+    """Stable, deterministic id for a cancellation set. Changes whenever
+    the set changes, so traces tied to formula_version v1 cannot be
+    silently re-interpreted under a different cancellation policy.
+    """
+
+    import hashlib
+
+    canonical = ",".join(sorted({v.upper() for v in values}))
+    return "cs-" + hashlib.sha256(canonical.encode()).hexdigest()[:8]
 
 # Default per-query wall-clock cap (seconds). Aligns conservatively with
 # spec §8.7 NFRs: panel drill-down < 2s, dashboard load < 3s, full RAMS
@@ -182,12 +201,22 @@ class Period(_Strict):
 
 
 class Scope(_Strict):
-    """Aggregation level + identifiers. Asset-hierarchy filter."""
+    """Aggregation level + identifiers. Combines asset-hierarchy filters
+    with two WO-side filters: ``line`` (OR-006) and ``station_code``
+    (OR-003). The latter two are orthogonal to ``level`` and may be
+    combined with any aggregation level.
+    """
 
     level: ScopeLevel = ScopeLevel.FLEET
     system: Optional[str] = None
     subsystem: Optional[str] = None
     asset_tag: Optional[str] = None
+    # OR-006: line read from WO.cc_line; data-driven, accepts any value
+    # without code change.
+    line: Optional[str] = None
+    # OR-003: station_code = LEFT(LOCATION, 3) derived at query time;
+    # raw LOCATION never mutated.
+    station_code: Optional[str] = None
 
     @model_validator(mode="after")
     def _consistent(self) -> "Scope":
@@ -201,6 +230,11 @@ class Scope(_Strict):
             )
         if self.level == ScopeLevel.ASSET and not self.asset_tag:
             raise ValueError("scope level=asset requires `asset_tag`")
+        if self.station_code is not None and len(self.station_code) != 3:
+            raise ValueError(
+                f"station_code must be exactly 3 characters "
+                f"(LEFT(LOCATION, 3) per OR-003); got {self.station_code!r}"
+            )
         return self
 
 
@@ -239,7 +273,12 @@ class ExclusionCount(_Strict):
 
 
 class Trace(_Strict):
-    """Calculation trace per spec §11.2 / EP-05-US-001."""
+    """Calculation trace per spec §11.2 / EP-05-US-001.
+
+    DEF-002 adds ``cancellation_set_version`` so the policy under which a
+    metric was computed (OR-009) is captured alongside dataset_version
+    and formula_version for audit reconstruction.
+    """
 
     trace_id: str
     metric: str
@@ -257,6 +296,7 @@ class Trace(_Strict):
     formula_version: str
     wo_dataset_version: str
     asset_dataset_version: str
+    cancellation_set_version: str
     null_reason: Optional[str] = None
     computed_at: datetime
 
@@ -371,6 +411,20 @@ def _scope_filter_params(scope: Scope) -> tuple:
     )
 
 
+def _wo_scope_filter_params(scope: Scope) -> tuple:
+    """Four-tuple matching two (?, ?) pairs for WO-side filters: line
+    (OR-006, ``cc_line``) and station_code (OR-003, ``LEFT(location, 3)``).
+
+    These are applied in the WO CTE rather than the asset CTE because both
+    columns live on the WO record per spec §1.3 / OR-002 (WO is master).
+    """
+
+    return (
+        scope.line, scope.line,
+        scope.station_code, scope.station_code,
+    )
+
+
 def _mtbf_confidence(failures: int, oh: Optional[float]) -> ConfidenceState:
     """spec §2.1 confidence rules."""
 
@@ -455,19 +509,21 @@ class AnalyticsQueryService:
         statement_timeout_seconds: Optional[float] = (
             _DEFAULT_STATEMENT_TIMEOUT_SECONDS
         ),
+        cancellation_set: Optional[tuple] = None,
     ) -> None:
         """Construct the service.
 
         Args:
             parquet_root: ADR-002 parquet root.
             duckdb_threads: optional DuckDB thread cap.
-            statement_timeout_seconds: per-query wall-clock cap. Pass None
-                to disable. Default 30s — any individual analytics query
-                exceeding this is aborted as a runaway. The cap covers
-                full RAMS recompute (<60s NFR, spec §8.7) with margin.
-                Implemented Python-side via threading.Timer +
-                duckdb.connection.interrupt() because DuckDB 1.5 does not
-                expose a per-statement timeout setting.
+            statement_timeout_seconds: per-query wall-clock cap. Default
+                30s; aborts any individual query that exceeds it.
+            cancellation_set: tuple of WO status values that mean
+                "cancelled" (OR-009). Defaults to
+                ("CAN", "CANCEL", "CANCELLED"). Operators can pass a
+                different tuple — e.g. add American spelling "CANCELED" —
+                without code changes; ``cancellation_set_version`` in
+                every emitted trace records exactly which set was used.
         """
 
         self._parquet_root = Path(parquet_root).resolve()
@@ -486,7 +542,29 @@ class AnalyticsQueryService:
                 "statement_timeout_seconds must be positive or None"
             )
         self._timeout_seconds = statement_timeout_seconds
+        self._cancellation_set: tuple = tuple(
+            v.upper() for v in (cancellation_set or _DEFAULT_CANCELLATION_SET)
+        )
+        if not self._cancellation_set:
+            raise ValueError("cancellation_set cannot be empty")
+        self._cancellation_set_version: str = _cancellation_set_version(
+            self._cancellation_set
+        )
         self._views: dict = {}
+
+    @property
+    def cancellation_set(self) -> tuple:
+        return self._cancellation_set
+
+    @property
+    def cancellation_set_version(self) -> str:
+        return self._cancellation_set_version
+
+    def _cancellation_placeholders(self) -> tuple:
+        """Return ('?,?,?,...', [val1, val2, ...]) for SQL inlining."""
+
+        placeholders = ",".join(["?"] * len(self._cancellation_set))
+        return placeholders, list(self._cancellation_set)
 
     def _execute(
         self, sql: str, params: Optional[list] = None
@@ -575,6 +653,13 @@ class AnalyticsQueryService:
         month_fps = _month_fingerprints(filters.period)
         fp_placeholders = ",".join(["?"] * len(month_fps))
 
+        cancel_placeholders, cancel_values = self._cancellation_placeholders()
+
+        # OR-009 failure definition: WORKTYPE='CM' AND status NOT IN
+        # cancellation_set. Note this is broader than the prior status IN
+        # {INPRG,COMP,CLOSE} filter — OPEN CM WOs now count as failures.
+        # OR-006: line filter on WO.cc_line.
+        # OR-003: station_code = LEFT(LOCATION, 3) at query time only.
         sql = f"""
         WITH
         asset_first_wo AS (
@@ -621,6 +706,11 @@ class AnalyticsQueryService:
             WHERE w.report_date >= ? AND w.report_date < ?
               AND CAST(w.year AS BIGINT) * 100 + CAST(w.month AS BIGINT)
                   IN ({fp_placeholders})
+              -- OR-006: line filter
+              AND (? IS NULL OR w.cc_line = ?)
+              -- OR-003: station_code = LEFT(LOCATION, 3); raw LOCATION
+              -- preserved verbatim, derivation is query-time only.
+              AND (? IS NULL OR LEFT(COALESCE(w.location, ''), 3) = ?)
         ),
         cm_in_period AS (
             SELECT w.*
@@ -629,15 +719,18 @@ class AnalyticsQueryService:
             WHERE w.worktype = 'CM'
         ),
         failures AS (
+            -- OR-009: any CM WO whose status is NOT in the cancellation
+            -- set counts as a failure. Cancellation set is configurable
+            -- and traced via cancellation_set_version.
             SELECT DISTINCT wonum
             FROM cm_in_period
-            WHERE status IN ('INPRG','COMP','CLOSE')
+            WHERE status NOT IN ({cancel_placeholders})
         ),
         excl_dup AS (
             SELECT
-                COUNT(*) FILTER (WHERE status IN ('INPRG','COMP','CLOSE'))
+                COUNT(*) FILTER (WHERE status NOT IN ({cancel_placeholders}))
                   - COUNT(DISTINCT wonum) FILTER (
-                        WHERE status IN ('INPRG','COMP','CLOSE')
+                        WHERE status NOT IN ({cancel_placeholders})
                     ) AS c
             FROM cm_in_period
         ),
@@ -647,10 +740,12 @@ class AnalyticsQueryService:
             JOIN scoped_assets s ON s.asset_tag = w.asset_tag
             WHERE w.worktype <> 'CM'
         ),
-        excl_invalid_status AS (
+        excl_cancelled AS (
+            -- Renamed from excl_invalid_status (OR-009): the only
+            -- "invalid" status now is membership in the cancellation set.
             SELECT COUNT(DISTINCT wonum) AS c
             FROM cm_in_period
-            WHERE status NOT IN ('INPRG','COMP','CLOSE')
+            WHERE status IN ({cancel_placeholders})
         ),
         excl_orphan AS (
             SELECT COUNT(DISTINCT w.wonum) AS c
@@ -668,7 +763,7 @@ class AnalyticsQueryService:
             (SELECT COUNT(*)       FROM failures)            AS failures,
             (SELECT c              FROM excl_dup)            AS excl_dup,
             (SELECT c              FROM excl_wrong_worktype) AS excl_wt,
-            (SELECT c              FROM excl_invalid_status) AS excl_st,
+            (SELECT c              FROM excl_cancelled)      AS excl_st,
             (SELECT c              FROM excl_orphan)         AS excl_orph,
             (SELECT c              FROM excl_future)         AS excl_fut
         """
@@ -678,6 +773,11 @@ class AnalyticsQueryService:
             filters.period.start.date(), filters.period.end.date(),
             filters.period.start, filters.period.end,
             *month_fps,
+            *_wo_scope_filter_params(filters.scope),
+            *cancel_values,        # failures: NOT IN cancellation_set
+            *cancel_values,        # excl_dup: total NOT IN cancellation_set
+            *cancel_values,        # excl_dup: distinct NOT IN cancellation_set
+            *cancel_values,        # excl_cancelled: IN cancellation_set
         ]
 
         row = self._execute(sql, params).fetchone()
@@ -818,6 +918,10 @@ class AnalyticsQueryService:
             )
             formula_ref = self._FORMULA_REFS["MTTR_DOWNTIME"]
 
+        # OR-005: MTTR aggregates restricted to status ∈ {COMP, CLOSE}.
+        # Previously the CTE included OPEN/INPRG/CAN so coverage % under-
+        # represented; now total_cm reflects only completable WOs.
+        # OR-006/OR-003: line + station_code applied at WO level.
         sql = f"""
         WITH
         scoped_assets AS (
@@ -836,7 +940,12 @@ class AnalyticsQueryService:
               AND CAST(w.year AS BIGINT) * 100 + CAST(w.month AS BIGINT)
                   IN ({fp_placeholders})
               AND w.worktype = 'CM'
-              AND w.status IN ('OPEN','INPRG','COMP','CLOSE','CAN')
+              -- OR-005: only completable WOs feed repair-time aggregates.
+              AND w.status IN ('COMP','CLOSE')
+              -- OR-006: line filter
+              AND (? IS NULL OR w.cc_line = ?)
+              -- OR-003: station_code = LEFT(LOCATION, 3) at query time
+              AND (? IS NULL OR LEFT(COALESCE(w.location, ''), 3) = ?)
         )
         SELECT
             (SELECT AVG({duration_expr})
@@ -861,6 +970,7 @@ class AnalyticsQueryService:
             *_scope_filter_params(filters.scope),
             filters.period.start, filters.period.end,
             *month_fps,
+            *_wo_scope_filter_params(filters.scope),
         ]
         row = self._execute(sql, params).fetchone()
         mttr = float(row[0]) if row[0] is not None else None
@@ -1013,16 +1123,19 @@ class AnalyticsQueryService:
         month_fps = _month_fingerprints(filters.period)
         fp_placeholders = ",".join(["?"] * len(month_fps))
 
+        cancel_placeholders, cancel_values = self._cancellation_placeholders()
         sql = f"""
         WITH cm AS (
             SELECT DISTINCT ON (w.wonum)
                 w.wonum, w.asset_tag, w.delay_hours
             FROM {wo_view} w
             WHERE w.worktype = 'CM'
-              AND w.status IN ('INPRG','COMP','CLOSE')
+              AND w.status NOT IN ({cancel_placeholders})  -- OR-009
               AND w.report_date >= ? AND w.report_date < ?
               AND CAST(w.year AS BIGINT) * 100 + CAST(w.month AS BIGINT)
                   IN ({fp_placeholders})
+              AND (? IS NULL OR w.cc_line = ?)            -- OR-006
+              AND (? IS NULL OR LEFT(COALESCE(w.location, ''), 3) = ?)  -- OR-003
         ),
         joined AS (
             SELECT a.system, c.wonum, COALESCE(c.delay_hours, 0.0) AS dh
@@ -1040,8 +1153,10 @@ class AnalyticsQueryService:
         """
 
         params: list = [
+            *cancel_values,
             filters.period.start, filters.period.end,
             *month_fps,
+            *_wo_scope_filter_params(filters.scope),
             *_scope_filter_params(filters.scope),
             limit,
         ]
@@ -1126,6 +1241,8 @@ class AnalyticsQueryService:
             WHERE w.report_date >= ? AND w.report_date < ?
               AND CAST(w.year AS BIGINT) * 100 + CAST(w.month AS BIGINT)
                   IN ({fp_placeholders})
+              AND (? IS NULL OR w.cc_line = ?)            -- OR-006
+              AND (? IS NULL OR LEFT(COALESCE(w.location, ''), 3) = ?)  -- OR-003
         )
         SELECT
             CAST(strftime(report_date, '%Y') AS INTEGER) AS y,
@@ -1141,6 +1258,7 @@ class AnalyticsQueryService:
             *_scope_filter_params(filters.scope),
             filters.period.start, filters.period.end,
             *month_fps,
+            *_wo_scope_filter_params(filters.scope),
         ]
         rows = self._execute(sql, params).fetchall()
         buckets = [
@@ -1327,6 +1445,7 @@ class AnalyticsQueryService:
             formula_version=filters.formula_version,
             wo_dataset_version=dataset_version,
             asset_dataset_version=filters.asset_dataset_version,
+            cancellation_set_version=self._cancellation_set_version,
             null_reason=null_reason,
             computed_at=datetime.now(timezone.utc),
         )

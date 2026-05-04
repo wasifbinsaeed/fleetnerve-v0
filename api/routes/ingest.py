@@ -315,12 +315,18 @@ class CommitRequest(_Strict):
     raw_store from ``/preview``. Commit references it by ``raw_id`` and
     supplies the user-confirmed mapping plus the entity it should be
     ingested as.
+
+    Optional ``wo_dataset_version`` is consumed only when ``dataset_type``
+    is ``"fracas"`` — it identifies the WO snapshot against which OR-002
+    conflict diagnostics are emitted. Without it, FRACAS still ingests
+    cleanly; the audit pass is simply skipped.
     """
 
     raw_id: str = Field(..., min_length=1, max_length=128)
     mapping: dict
     dataset_type: EntityLiteral
     uploaded_by: str = Field(..., min_length=1, max_length=200)
+    wo_dataset_version: Optional[str] = None
 
 
 class CommitResponse(_Strict):
@@ -358,6 +364,159 @@ class ActivityEntry(_Strict):
 
 
 _PREVIEW_SAMPLE_LIMIT = 10
+
+
+# Per spec §1.4 + OR-002: WO-canonical fields whose source columns
+# appear in the FRACAS export but are auto-ignored by the FRACAS mapper
+# (because WO is master). Mapping is FRACAS source-column-name →
+# WO canonical field name.
+_FRACAS_TO_WO_OVERLAP: dict = {
+    "DESCRIPTION": "description",
+    "WORKTYPE": "worktype",
+    "LOCATION": "location",
+    "ASSETNUM": "asset_num",
+    "STATUS": "status",
+    "CCRELIABILITY": "cc_reliability",
+    "CCWORKUNDERWARRANTY": "cc_work_under_warranty",
+    "CCWARRANTYCOMMENTS": "cc_warranty_comments",
+    "CCTRDELAY": "delay_hours",
+    "CCDEPARTMENT": "cc_department",
+    "ACTSTART": "act_start",
+    "ACTFINISH": "act_finish",
+    "OWNERGROUP": "owner_group",
+    "PERSONGROUP": "person_group",
+}
+
+
+def _emit_wo_fracas_conflict_diagnostics(
+    *,
+    fracas_source_path: Path,
+    wo_dataset_version: str,
+    parquet_root: Path,
+    upload_id: str,
+) -> int:
+    """OR-002 audit pass.
+
+    For every row in the FRACAS source CSV, compare WO-canonical field
+    values against the WO record with the same WONUM in
+    ``wo_dataset_version``. Emit one structured diagnostic per conflict.
+
+    Returns the count of conflicts emitted (exposed for testing).
+
+    Scope notes:
+      - This is an INTEGRITY AUDIT, not an analytics query — it does not
+        run through ``services.analytics_query_service`` and does not
+        violate the EP-RAMS-001 standing rule.
+      - WO is master per OR-002: the comparison is purely diagnostic.
+        FRACAS-side values are NOT written to canonical storage; the
+        adapter already drops them at mapping time.
+      - Missing WO snapshot or unreadable WO Parquet → log a single
+        info-level skip and return 0. Never fails the commit.
+    """
+
+    import pyarrow.parquet as pq
+
+    wo_root = (
+        parquet_root / "work_order"
+        / f"dataset_version={wo_dataset_version}"
+    )
+    if not wo_root.exists():
+        logger.info(
+            json.dumps({
+                "event": "wo_fracas_conflict_audit_skipped",
+                "reason": "wo_dataset_not_found",
+                "wo_dataset_version": wo_dataset_version,
+                "upload_id": upload_id,
+            })
+        )
+        return 0
+
+    # Read only the WO columns we'll compare. Keyed lookup by wonum.
+    wo_columns = ["wonum"] + sorted(set(_FRACAS_TO_WO_OVERLAP.values()))
+    try:
+        wo_table = pq.read_table(wo_root, columns=wo_columns)
+    except Exception as exc:
+        logger.info(
+            json.dumps({
+                "event": "wo_fracas_conflict_audit_skipped",
+                "reason": f"wo_read_failed: {exc}",
+                "wo_dataset_version": wo_dataset_version,
+                "upload_id": upload_id,
+            })
+        )
+        return 0
+
+    wo_lookup: dict = {}
+    for row in wo_table.to_pylist():
+        wonum = row.get("wonum")
+        if wonum is not None:
+            wo_lookup[str(wonum)] = row
+
+    conflict_count = 0
+    try:
+        with fracas_source_path.open(
+            "r", encoding="utf-8-sig", newline=""
+        ) as fh:
+            reader = csv.DictReader(fh)
+            present_overlaps = [
+                (src, wo_field)
+                for src, wo_field in _FRACAS_TO_WO_OVERLAP.items()
+                if src in (reader.fieldnames or [])
+            ]
+            for row_idx, row in enumerate(reader):
+                wonum = row.get("WONUM")
+                if not wonum:
+                    continue
+                wo_row = wo_lookup.get(str(wonum))
+                if wo_row is None:
+                    continue
+                for src_col, wo_field in present_overlaps:
+                    fracas_val = row.get(src_col)
+                    if fracas_val is None or str(fracas_val).strip() == "":
+                        continue
+                    wo_val = wo_row.get(wo_field)
+                    # Stringify both for comparison; canonical types are
+                    # heterogeneous (datetime, enum, str) but the audit
+                    # only flags genuine mismatches.
+                    fracas_norm = str(fracas_val).strip()
+                    wo_norm = "" if wo_val is None else str(wo_val).strip()
+                    if fracas_norm != wo_norm:
+                        conflict_count += 1
+                        logger.warning(
+                            json.dumps({
+                                "event": "wo_fracas_field_conflict",
+                                "rule": "OR-002",
+                                "wonum": str(wonum),
+                                "field": wo_field,
+                                "source_column": src_col,
+                                "wo_value": wo_norm,
+                                "fracas_value": fracas_norm,
+                                "resolution": "wo_value_used",
+                                "wo_dataset_version": wo_dataset_version,
+                                "upload_id": upload_id,
+                                "fracas_row_index": row_idx,
+                            })
+                        )
+    except OSError as exc:
+        logger.info(
+            json.dumps({
+                "event": "wo_fracas_conflict_audit_skipped",
+                "reason": f"fracas_read_failed: {exc}",
+                "upload_id": upload_id,
+            })
+        )
+        return conflict_count
+
+    logger.info(
+        json.dumps({
+            "event": "wo_fracas_conflict_audit_complete",
+            "rule": "OR-002",
+            "wo_dataset_version": wo_dataset_version,
+            "upload_id": upload_id,
+            "conflicts_logged": conflict_count,
+        })
+    )
+    return conflict_count
 
 
 _CANONICAL_MODELS = {
@@ -736,8 +895,20 @@ async def commit_upload(request: CommitRequest) -> CommitResponse:
         formula_version=cfg.formula_version,
     )
     writer = ParquetWriter(cfg.parquet_root)
+    # FRACAS records carry no native report_date (per spec §1.4 they're
+    # 1:N to WO and the date is sourced from the linked WO at query
+    # time). Use the upload date as the partition driver — keeps all
+    # rows from one upload in one year/month bucket; the per-WO date is
+    # reconstructed via the WO join when analytics need it.
+    record_partition_date = (
+        started_at.date() if entity == "fracas" else None
+    )
     try:
-        write_result = writer.write(n_result.records, metadata=metadata)
+        write_result = writer.write(
+            n_result.records,
+            metadata=metadata,
+            record_partition_date=record_partition_date,
+        )
     except ValueError as exc:
         _finalize_failure(upload_id, activity_entry, str(exc))
         raise HTTPException(
@@ -761,6 +932,22 @@ async def commit_upload(request: CommitRequest) -> CommitResponse:
         )
     except Exception:
         logger.exception("commit: failed to persist rejection log")
+
+    # OR-002 audit: when FRACAS commits with a wo_dataset_version
+    # reference, emit conflict diagnostics for every WO-canonical field
+    # the FRACAS source disagreed with WO on. Best-effort — never fails
+    # the commit. WO is master; FRACAS values were already dropped at
+    # mapping time, so this is purely diagnostic.
+    if entity == "fracas" and request.wo_dataset_version is not None:
+        try:
+            _emit_wo_fracas_conflict_diagnostics(
+                fracas_source_path=preview.stored_path,
+                wo_dataset_version=request.wo_dataset_version,
+                parquet_root=cfg.parquet_root,
+                upload_id=upload_id,
+            )
+        except Exception:
+            logger.exception("commit: OR-002 conflict audit failed (non-fatal)")
 
     _set_status(upload_id, "recompute", 70, dataset_version=dataset_version)
 
