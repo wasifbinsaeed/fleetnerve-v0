@@ -14,3 +14,6 @@ __pycache__/
 !.env.example
 
 *.log
+
+# Runtime data directory — created by main.py at boot
+data/
