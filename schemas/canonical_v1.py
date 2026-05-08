@@ -23,11 +23,21 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from enum import Enum, IntEnum
-from typing import Optional
+from typing import ClassVar, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-SCHEMA_VERSION: str = "v1"
+from schemas.schema_versions import (
+    CURRENT_SCHEMA_VERSION,
+    SCHEMA_VERSION_MAP,
+    UnknownEntityError,
+    get_schema_version,
+)
+
+# Backward-compatible alias for the single-global-version era. New code
+# should resolve per-entity versions through
+# ``schemas.schema_versions.get_schema_version(<entity>)`` instead.
+SCHEMA_VERSION: str = CURRENT_SCHEMA_VERSION
 
 
 # ---------------------------------------------------------------------------
@@ -40,6 +50,12 @@ class CanonicalModel(BaseModel):
 
     - extra="forbid": unknown fields raise ValidationError.
     - strict=True: no implicit type coercion (e.g. "1" -> 1 is rejected).
+
+    Subclasses bind themselves to the per-entity schema-version registry
+    by setting ``SCHEMA_ENTITY`` to a key in
+    :data:`schemas.schema_versions.SCHEMA_VERSION_MAP`. ``schema_version()``
+    then resolves the registered version through the map — no model
+    hard-codes its own version string.
     """
 
     model_config = ConfigDict(
@@ -47,6 +63,18 @@ class CanonicalModel(BaseModel):
         strict=True,
         validate_assignment=True,
     )
+
+    SCHEMA_ENTITY: ClassVar[Optional[str]] = None
+
+    @classmethod
+    def schema_version(cls) -> str:
+        if cls.SCHEMA_ENTITY is None:
+            raise UnknownEntityError(
+                f"{cls.__name__} has no SCHEMA_ENTITY binding. Register "
+                f"the entity in SCHEMA_VERSION_MAP and set the "
+                f"SCHEMA_ENTITY ClassVar on the model."
+            )
+        return get_schema_version(cls.SCHEMA_ENTITY)
 
 
 # ---------------------------------------------------------------------------
@@ -166,6 +194,8 @@ class WorkOrder(CanonicalModel):
     Required fields: wonum, worktype, status, description, asset_tag,
     report_date.
     """
+
+    SCHEMA_ENTITY: ClassVar[str] = "work_order"
 
     wonum: str = Field(
         ..., description="Canonical WO identifier. FRACAS join key."
@@ -304,6 +334,8 @@ class FracasRecord(CanonicalModel):
     rows, analyst-confirmed classifications, and a linkage identifier.
     """
 
+    SCHEMA_ENTITY: ClassVar[str] = "fracas_record"
+
     wonum: str = Field(
         ...,
         description="Joins to WO. Every FRACAS wonum must exist in the active WO dataset (referential integrity at ingestion).",
@@ -402,6 +434,8 @@ class SystemMapping(CanonicalModel):
     Parquet write).
     """
 
+    SCHEMA_ENTITY: ClassVar[str] = "system_mapping"
+
     person_group: str = Field(
         ...,
         description="Maximo PERSONGROUP value (the crew assigned to do the work).",
@@ -428,6 +462,9 @@ class SystemMapping(CanonicalModel):
 
 __all__ = [
     "SCHEMA_VERSION",
+    "CURRENT_SCHEMA_VERSION",
+    "SCHEMA_VERSION_MAP",
+    "get_schema_version",
     "CanonicalModel",
     "AssetClass",
     "WorkType",

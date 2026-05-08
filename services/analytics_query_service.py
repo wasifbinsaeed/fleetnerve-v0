@@ -47,6 +47,7 @@ from pydantic import (
 )
 
 from schemas.canonical_v1 import SCHEMA_VERSION
+from schemas.schema_versions import get_schema_version
 
 logger = logging.getLogger(__name__)
 
@@ -1441,7 +1442,7 @@ class AnalyticsQueryService:
             excluded_records=excluded_total,
             excluded_by_reason=excluded_by_reason,
             formula_reference=formula_reference,
-            schema_version=SCHEMA_VERSION,
+            schema_version=get_schema_version("work_order"),
             formula_version=filters.formula_version,
             wo_dataset_version=dataset_version,
             asset_dataset_version=filters.asset_dataset_version,
