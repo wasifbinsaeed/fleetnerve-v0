@@ -8,7 +8,7 @@
   import TraceDrawer from '$lib/components/TraceDrawer.svelte';
   import {
     defaultFailureFilters,
-    getFailureAnalysis,
+    failureAnalysisAdapter,
     getFailureAnalysisFilterOptions,
     type FailureAnalysisFilters,
     type FailureAnalysisResponse,
@@ -45,7 +45,7 @@
     loading = true;
     error = '';
     try {
-      const next = await getFailureAnalysis(nextFilters);
+      const next = await failureAnalysisAdapter.getFailureAnalysis(nextFilters);
       if (token !== reloadToken) return;
       response = next;
       if (!next.tabs.some((tab) => tab.id === activeTab)) activeTab = next.tabs[0]?.id ?? '';

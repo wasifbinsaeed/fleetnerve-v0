@@ -113,6 +113,10 @@ export type FailureAnalysisResponse = {
   missing_data_items: DqItem[];
 };
 
+export type FailureAnalysisAdapter = {
+  getFailureAnalysis(filters: FailureAnalysisFilters): Promise<FailureAnalysisResponse>;
+};
+
 const mockFilterOptions: FilterOptions = {
   years: [2026, 2025],
   months: [1, 2, 3, 4, 5],
@@ -219,93 +223,108 @@ export async function getFailureAnalysisFilterOptions() {
   return mockFilterOptions;
 }
 
-export async function getFailureAnalysis(filters: FailureAnalysisFilters): Promise<FailureAnalysisResponse> {
-  await sleep();
-  const factor = filterFactor(filters);
-  const totalWo = Math.max(1, Math.round(259 * factor));
-  const partial = filters.period_days === 365 && filters.months.length < 12;
-  const mttr = round(344.52 / Math.max(0.6, factor), 2);
-  const mrt = round(101.69 / Math.max(0.65, factor), 2);
-  const mtbf = round(42.16 * Math.max(0.72, factor), 2);
+class MockFailureAnalysisAdapter implements FailureAnalysisAdapter {
+  async getFailureAnalysis(filters: FailureAnalysisFilters): Promise<FailureAnalysisResponse> {
+    await sleep();
+    const factor = filterFactor(filters);
+    const totalWo = Math.max(1, Math.round(259 * factor));
+    const partial = filters.period_days === 365 && filters.months.length < 12;
+    const mttr = round(344.52 / Math.max(0.6, factor), 2);
+    const mrt = round(101.69 / Math.max(0.65, factor), 2);
+    const mtbf = round(42.16 * Math.max(0.72, factor), 2);
 
-  const kpis: Metric[] = [
-    { id: 'total_wo', label: 'Total WO', value: totalWo, unit: 'count', lens: 'operational', confidence: 'reliable', trace_id: 'trace_total_wo' },
-    { id: 'mttr_avg', label: 'MTTR AVG', value: mttr, unit: 'hours', lens: 'operational', confidence: 'partial', trace_id: 'trace_mttr_avg' },
-    { id: 'mrt_avg', label: 'MRT AVG', value: mrt, unit: 'hours', lens: 'operational', confidence: 'partial', trace_id: 'trace_mrt_avg' },
-    {
-      id: 'mtbf',
-      label: 'MTBF',
-      value: mtbf,
-      unit: 'hours',
-      lens: 'operational',
-      confidence: partial ? 'partial' : 'reliable',
-      window_partial: partial,
-      window_coverage_pct: partial ? 72 : 100,
-      trace_id: 'trace_mtbf',
-      pass_fail_status: partial ? 'unavailable' : null,
-      display_warning: partial ? 'PARTIAL_WINDOW' : null
-    }
-  ];
-
-  const panels: Record<string, PanelData> = {
-    top_failing_assets: panel('top_failing_assets', 'Top Failing Assets', 'Assets generating the highest corrective workload.', 'up', filters.period_days, [
-      { asset: 'SIG - Point Machine', station: '2A3', line: 'L2', work_orders: Math.round(31 * factor), mttr_hours: round(18.4 / Math.max(0.7, factor)) },
-      { asset: 'PSD - Platform Door Controller', station: '1C1', line: 'L1', work_orders: Math.round(24 * factor), mttr_hours: round(11.2 / Math.max(0.7, factor)) },
-      { asset: 'RST - Bogie Suspension', station: '1A2', line: 'L1', work_orders: Math.round(18 * factor), mttr_hours: round(9.6 / Math.max(0.7, factor)) }
-    ]),
-    repetitive_failures: panel('repetitive_failures', 'Repetitive Failures', 'Repeated CM events on the same equipment family.', 'flat', filters.period_days, [
-      { system: 'SIG', pattern: 'Point machine repeated loss of detection', repeats: Math.round(12 * factor), latest_station: '2A3' },
-      { system: 'PSD', pattern: 'Door controller intermittent fault', repeats: Math.round(9 * factor), latest_station: '1C1' }
-    ]),
-    open_cm_work_orders: panel('open_cm_work_orders', 'Open CM Work Orders', 'Open corrective work currently waiting on action.', 'down', filters.period_days, [
-      { wonum: 'WO-240188', priority: 1, station: '2A3', age_days: 7, owner: 'SIGCOOR1' },
-      { wonum: 'WO-240203', priority: 2, station: '1B1', age_days: 4, owner: 'RSTCOOR1' }
-    ]),
-    train_delay_correlation: panel('train_delay_correlation', 'Train Delay Correlation', 'Corrective failures correlated with train-delay impact.', 'up', filters.period_days, [
-      { system: 'SIG', delay_hours: round(18.5 * factor), work_orders: Math.round(14 * factor), reliability_class: 'SERVICE AFFECTING - DELAY' },
-      { system: 'PSD', delay_hours: round(9.3 * factor), work_orders: Math.round(8 * factor), reliability_class: 'SERVICE AFFECTING - NO DELAY' }
-    ]),
-    pm_due: panel('pm_due', 'PM Due', 'Preventive maintenance due in the selected period.', 'flat', filters.period_days, [
-      { system: 'SIG', due_count: Math.round(42 * factor), overdue_count: Math.round(5 * factor), next_due: '2026-05-14' },
-      { system: 'RST', due_count: Math.round(31 * factor), overdue_count: Math.round(3 * factor), next_due: '2026-05-16' }
-    ]),
-    pm_compliance: panel('pm_compliance', 'PM Compliance', 'Preventive maintenance completion against expected schedule.', 'down', filters.period_days, [
-      { system: 'SIG', compliance_pct: 91, missed_tasks: Math.round(4 * factor) },
-      { system: 'RST', compliance_pct: 88, missed_tasks: Math.round(6 * factor) }
-    ]),
-    spare_parts_risk: panel(
-      'spare_parts_risk',
-      'Spare Parts Risk',
-      'Failure patterns with material consumption risk.',
-      'up',
-      filters.period_days,
-      [{ part: 'Point machine detector kit', item_qty: null, related_failures: Math.round(17 * factor), risk: 'Target not yet supplied' }],
+    const kpis: Metric[] = [
+      { id: 'total_wo', label: 'Total WO', value: totalWo, unit: 'count', lens: 'operational', confidence: 'reliable', trace_id: 'trace_total_wo' },
+      { id: 'mttr_avg', label: 'MTTR AVG', value: mttr, unit: 'hours', lens: 'operational', confidence: 'partial', trace_id: 'trace_mttr_avg' },
+      { id: 'mrt_avg', label: 'MRT AVG', value: mrt, unit: 'hours', lens: 'operational', confidence: 'partial', trace_id: 'trace_mrt_avg' },
       {
-        reason: 'Spare consumption target not yet supplied.',
-        affected_entity: 'spare_consumption_target',
-        link_to_missing_data_module: '/missing-data?item=spare_consumption_target'
+        id: 'mtbf',
+        label: 'MTBF',
+        value: mtbf,
+        unit: 'hours',
+        lens: 'operational',
+        confidence: partial ? 'partial' : 'reliable',
+        window_partial: partial,
+        window_coverage_pct: partial ? 72 : 100,
+        trace_id: 'trace_mtbf',
+        pass_fail_status: partial ? 'unavailable' : null,
+        display_warning: partial ? 'PARTIAL_WINDOW' : null
       }
-    )
-  };
+    ];
 
-  const traceIds = [...kpis.map((item) => item.trace_id), ...Object.values(panels).map((item) => item.trace_id)];
-  const traces = Object.fromEntries(traceIds.map((traceId) => [traceId, makeTrace(traceId, filters, totalWo, traceId === 'trace_mtbf' && partial)]));
+    const panels: Record<string, PanelData> = {
+      top_failing_assets: panel('top_failing_assets', 'Top Failing Assets', 'Assets generating the highest corrective workload.', 'up', filters.period_days, [
+        { asset: 'SIG - Point Machine', station: '2A3', line: 'L2', work_orders: Math.round(31 * factor), mttr_hours: round(18.4 / Math.max(0.7, factor)) },
+        { asset: 'PSD - Platform Door Controller', station: '1C1', line: 'L1', work_orders: Math.round(24 * factor), mttr_hours: round(11.2 / Math.max(0.7, factor)) },
+        { asset: 'RST - Bogie Suspension', station: '1A2', line: 'L1', work_orders: Math.round(18 * factor), mttr_hours: round(9.6 / Math.max(0.7, factor)) }
+      ]),
+      repetitive_failures: panel('repetitive_failures', 'Repetitive Failures', 'Repeated CM events on the same equipment family.', 'flat', filters.period_days, [
+        { system: 'SIG', pattern: 'Point machine repeated loss of detection', repeats: Math.round(12 * factor), latest_station: '2A3' },
+        { system: 'PSD', pattern: 'Door controller intermittent fault', repeats: Math.round(9 * factor), latest_station: '1C1' }
+      ]),
+      open_cm_work_orders: panel('open_cm_work_orders', 'Open CM Work Orders', 'Open corrective work currently waiting on action.', 'down', filters.period_days, [
+        { wonum: 'WO-240188', priority: 1, station: '2A3', age_days: 7, owner: 'SIGCOOR1' },
+        { wonum: 'WO-240203', priority: 2, station: '1B1', age_days: 4, owner: 'RSTCOOR1' }
+      ]),
+      train_delay_correlation: panel('train_delay_correlation', 'Train Delay Correlation', 'Corrective failures correlated with train-delay impact.', 'up', filters.period_days, [
+        { system: 'SIG', delay_hours: round(18.5 * factor), work_orders: Math.round(14 * factor), reliability_class: 'SERVICE AFFECTING - DELAY' },
+        { system: 'PSD', delay_hours: round(9.3 * factor), work_orders: Math.round(8 * factor), reliability_class: 'SERVICE AFFECTING - NO DELAY' }
+      ]),
+      pm_due: panel('pm_due', 'PM Due', 'Preventive maintenance due in the selected period.', 'flat', filters.period_days, [
+        { system: 'SIG', due_count: Math.round(42 * factor), overdue_count: Math.round(5 * factor), next_due: '2026-05-14' },
+        { system: 'RST', due_count: Math.round(31 * factor), overdue_count: Math.round(3 * factor), next_due: '2026-05-16' }
+      ]),
+      pm_compliance: panel('pm_compliance', 'PM Compliance', 'Preventive maintenance completion against expected schedule.', 'down', filters.period_days, [
+        { system: 'SIG', compliance_pct: 91, missed_tasks: Math.round(4 * factor) },
+        { system: 'RST', compliance_pct: 88, missed_tasks: Math.round(6 * factor) }
+      ]),
+      spare_parts_risk: panel(
+        'spare_parts_risk',
+        'Spare Parts Risk',
+        'Failure patterns with material consumption risk.',
+        'up',
+        filters.period_days,
+        [{ part: 'Point machine detector kit', item_qty: null, related_failures: Math.round(17 * factor), risk: 'Target not yet supplied' }],
+        {
+          reason: 'Spare consumption target not yet supplied.',
+          affected_entity: 'spare_consumption_target',
+          link_to_missing_data_module: '/missing-data?item=spare_consumption_target'
+        }
+      )
+    };
 
-  return {
-    filter_echo: filters,
-    as_of: new Date().toISOString(),
-    kpis,
-    tabs,
-    panels,
-    traces,
-    missing_data_items: [
-      {
-        type: 'rams_target_missing',
-        severity: 'info',
-        count: 1,
-        details: [{ entity: 'spare_consumption_target' }],
-        remediation: 'Admin should add the missing target in the Missing Data module.'
-      }
-    ]
-  };
+    const traceIds = [...kpis.map((item) => item.trace_id), ...Object.values(panels).map((item) => item.trace_id)];
+    const traces = Object.fromEntries(traceIds.map((traceId) => [traceId, makeTrace(traceId, filters, totalWo, traceId === 'trace_mtbf' && partial)]));
+
+    return {
+      filter_echo: filters,
+      as_of: new Date().toISOString(),
+      kpis,
+      tabs,
+      panels,
+      traces,
+      missing_data_items: [
+        {
+          type: 'rams_target_missing',
+          severity: 'info',
+          count: 1,
+          details: [{ entity: 'spare_consumption_target' }],
+          remediation: 'Admin should add the missing target in the Missing Data module.'
+        }
+      ]
+    };
+  }
+}
+
+class LiveFailureAnalysisAdapter implements FailureAnalysisAdapter {
+  async getFailureAnalysis(_filters: FailureAnalysisFilters): Promise<FailureAnalysisResponse> {
+    throw new Error('Live Failure Analysis adapter is not implemented yet. Use VITE_FA_ADAPTER=mock until R2 ships /api/failure-analysis.');
+  }
+}
+
+export const failureAnalysisAdapter: FailureAnalysisAdapter =
+  import.meta.env.VITE_FA_ADAPTER === 'live' ? new LiveFailureAnalysisAdapter() : new MockFailureAnalysisAdapter();
+
+export function getFailureAnalysis(filters: FailureAnalysisFilters) {
+  return failureAnalysisAdapter.getFailureAnalysis(filters);
 }
