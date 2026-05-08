@@ -322,8 +322,13 @@ class LiveFailureAnalysisAdapter implements FailureAnalysisAdapter {
   }
 }
 
-export const failureAnalysisAdapter: FailureAnalysisAdapter =
-  import.meta.env.VITE_FA_ADAPTER === 'live' ? new LiveFailureAnalysisAdapter() : new MockFailureAnalysisAdapter();
+export function createFailureAnalysisAdapter(mode: 'mock' | 'live' = 'mock'): FailureAnalysisAdapter {
+  return mode === 'live' ? new LiveFailureAnalysisAdapter() : new MockFailureAnalysisAdapter();
+}
+
+export const failureAnalysisAdapter: FailureAnalysisAdapter = createFailureAnalysisAdapter(
+  import.meta.env.VITE_FA_ADAPTER === 'live' ? 'live' : 'mock'
+);
 
 export function getFailureAnalysis(filters: FailureAnalysisFilters) {
   return failureAnalysisAdapter.getFailureAnalysis(filters);
