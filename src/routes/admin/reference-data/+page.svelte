@@ -43,5 +43,5 @@
     {/if}
   </section>
 
-  <UploadWizard mode="reference" viewAs={$currentUser.viewAs} />
+  <UploadWizard mode="reference" viewAs={$currentUser.view_as !== null} />
 </div>
