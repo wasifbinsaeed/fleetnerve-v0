@@ -278,6 +278,13 @@ class Trace(_Strict):
     DEF-002 adds ``cancellation_set_version`` so the policy under which a
     metric was computed (OR-009) is captured alongside dataset_version
     and formula_version for audit reconstruction.
+
+    EP-02-FOUND-003 adds ``line_filter`` (ARCH-DEC-002 §3.2) plus the
+    partial-period pair ``window_partial`` / ``window_coverage_pct``
+    (ARCH-DEC-001 Decision 3 — Hybrid Option C). Defaults are
+    network-wide and full-coverage so existing _build_trace call sites
+    populate them implicitly until FOUND-004 lands the actual
+    partial-period computation.
     """
 
     trace_id: str
@@ -297,6 +304,15 @@ class Trace(_Strict):
     wo_dataset_version: str
     asset_dataset_version: str
     cancellation_set_version: str
+    # EP-02-FOUND-003: Line + partial-period contract.
+    # Flat fields per Contract v0.1 (frozen 2026-05-07 with R3); see
+    # PM clarification Q-FOUND-003a/b — no nesting, no reason field,
+    # no enum, two-field partial-period.
+    line_filter: dict = Field(
+        default_factory=lambda: {"L1": True, "L2": True}
+    )
+    window_partial: bool = False
+    window_coverage_pct: int = Field(default=100, ge=0, le=100)
     null_reason: Optional[str] = None
     computed_at: datetime
 
@@ -1427,7 +1443,15 @@ class AnalyticsQueryService:
         excluded_total: int,
         formula_reference: str,
         null_reason: Optional[str],
+        window_partial: bool = False,
+        window_coverage_pct: int = 100,
     ) -> Trace:
+        # EP-02-FOUND-003 / ARCH-DEC-002 §3.2: line_filter is derived
+        # from the scope. Network-wide is {"L1": True, "L2": True};
+        # a single-line filter inverts the other line. Anything outside
+        # the canonical two-line set is honoured but yields a filter
+        # where neither L1 nor L2 is enabled — caller chose it.
+        line_filter = self._build_line_filter(filters.scope.line)
         return Trace(
             trace_id=trace_id,
             metric=metric,
@@ -1446,9 +1470,28 @@ class AnalyticsQueryService:
             wo_dataset_version=dataset_version,
             asset_dataset_version=filters.asset_dataset_version,
             cancellation_set_version=self._cancellation_set_version,
+            line_filter=line_filter,
+            window_partial=window_partial,
+            window_coverage_pct=window_coverage_pct,
             null_reason=null_reason,
             computed_at=datetime.now(timezone.utc),
         )
+
+    @staticmethod
+    def _build_line_filter(scope_line: Optional[str]) -> dict:
+        """Translate ``scope.line`` into the Trace's flat dict form.
+
+        - ``None``   -> network-wide ({"L1": True, "L2": True}).
+        - ``"L1"``   -> {"L1": True, "L2": False}.
+        - ``"L2"``   -> {"L1": False, "L2": True}.
+        - other      -> both False (caller-supplied exotic value;
+                        the dict still has both keys so the contract
+                        shape is stable for R3's adapter).
+        """
+
+        if scope_line is None:
+            return {"L1": True, "L2": True}
+        return {"L1": scope_line == "L1", "L2": scope_line == "L2"}
 
     # -----------------------------------------------------------------
     # Internal: validation, view registration, schema verification

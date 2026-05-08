@@ -58,6 +58,7 @@ from services.ingestion import (
     ParquetWriter,
     RawStore,
 )
+from services.ingestion.derive_line import apply_derive_line
 from services.ingestion.parquet_writer import generate_dataset_version
 from services.recompute import (
     EmptyDatasetError,
@@ -403,6 +404,59 @@ _FRACAS_TO_WO_OVERLAP: dict = {
     "OWNERGROUP": "owner_group",
     "PERSONGROUP": "person_group",
 }
+
+
+def _persist_line_dq_flags(
+    parquet_root: Path,
+    *,
+    dataset_version: str,
+    raw_id: Optional[str],
+    source_filename: Optional[str],
+    flags: list,
+) -> Path:
+    """Write FOUND-002 Line DQ flags to a JSON sidecar.
+
+    Lives at ``<parquet_root>/ingestion_logs/<dataset_version>/line_dq_flags.json``.
+    Always written (even on zero flags) so the file's existence is an
+    audit signal that derive_line ran successfully on the upload.
+
+    Note: this sidecar is the interim surface. The eventual
+    ``/api/admin/data-quality`` endpoint (AC7, future story) will
+    consume from a proper store; until then, operators inspect via
+    this file.
+    """
+
+    log_dir = Path(parquet_root) / "ingestion_logs" / dataset_version
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "line_dq_flags.json"
+
+    counts_by_type: dict = {}
+    counts_by_severity: dict = {}
+    for flag in flags:
+        counts_by_type[flag.flag_type.value] = (
+            counts_by_type.get(flag.flag_type.value, 0) + 1
+        )
+        counts_by_severity[flag.severity.value] = (
+            counts_by_severity.get(flag.severity.value, 0) + 1
+        )
+
+    payload = {
+        "dataset_version": dataset_version,
+        "raw_id": raw_id,
+        "source_filename": source_filename,
+        "logged_at": datetime.now(timezone.utc).isoformat(),
+        "totals": {
+            "total_flags": len(flags),
+            "by_type": counts_by_type,
+            "by_severity": counts_by_severity,
+        },
+        "flags": [flag.to_dict() for flag in flags],
+    }
+
+    with log_path.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+
+    return log_path
 
 
 def _emit_wo_fracas_conflict_diagnostics(
@@ -918,6 +972,15 @@ async def commit_upload(request: CommitRequest) -> CommitResponse:
             status_code=status.HTTP_400_BAD_REQUEST, detail=msg
         )
 
+    # EP-02-FOUND-002: derive Line for WO rows and accumulate DQ flags.
+    # Runs *after* threshold check (so we don't pay the pass on a soon-
+    # to-be-rejected upload) but *before* parquet write (so the derived
+    # Line lands in the persisted snapshot). DQ flag persistence is
+    # best-effort: failure does not block the commit.
+    line_dq_flags: list = []
+    if entity == "work_order":
+        n_result.records, line_dq_flags = apply_derive_line(n_result.records)
+
     # EP-02-US-019: composite-uniqueness pre-check. For entities with a
     # registered uniqueness key (currently system_mapping on
     # person_group + owner_group), reject the entire upload if any tuple
@@ -992,6 +1055,23 @@ async def commit_upload(request: CommitRequest) -> CommitResponse:
         )
     except Exception:
         logger.exception("commit: failed to persist rejection log")
+
+    # EP-02-FOUND-002: persist DQ flag sidecar (always, even when empty,
+    # so the existence of the file is itself an audit signal). Storage
+    # of these flags is the responsibility of a future
+    # /api/admin/data-quality endpoint per AC7; this sidecar is the
+    # interim surface so flags are inspectable today.
+    if entity == "work_order":
+        try:
+            _persist_line_dq_flags(
+                cfg.parquet_root,
+                dataset_version=dataset_version,
+                raw_id=raw_id,
+                source_filename=preview.original_filename,
+                flags=line_dq_flags,
+            )
+        except Exception:
+            logger.exception("commit: failed to persist Line DQ flags")
 
     # OR-002 audit: when FRACAS commits with a wo_dataset_version
     # reference, emit conflict diagnostics for every WO-canonical field

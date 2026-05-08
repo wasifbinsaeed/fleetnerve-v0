@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from enum import Enum, IntEnum
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -242,6 +242,17 @@ class WorkOrder(CanonicalModel):
     cc_line: Optional[str] = Field(
         None,
         description="Line number (e.g., L1, L2). Powers Line filter in full MVP.",
+    )
+    line: Optional[Literal["L1", "L2"]] = Field(
+        None,
+        description=(
+            "Canonical Line dimension per ARCH-DEC-002 §3.1. Populated "
+            "by services.ingestion.derive_line during WO ingestion via "
+            "the priority chain CCLINE -> LOCATION first-character "
+            "fallback (FOUND-002). Constrained to 'L1' or 'L2'; rows "
+            "that resolve neither are stored as None and recorded in "
+            "the DQ flag stream as `line_unresolvable`."
+        ),
     )
     cc_department: Optional[str] = Field(
         None, description="Department classification."
