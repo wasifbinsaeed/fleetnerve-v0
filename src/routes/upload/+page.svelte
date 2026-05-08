@@ -24,7 +24,7 @@
         <h1 class="mt-1 text-2xl font-semibold text-slate-950 sm:text-3xl">Upload Data</h1>
       </div>
 
-      <UploadWizard viewAs={$currentUser.viewAs} />
+      <UploadWizard viewAs={$currentUser.view_as !== null} />
       <RecentActivityStrip />
     </div>
   </AdminShell>
