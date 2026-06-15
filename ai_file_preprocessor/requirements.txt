@@ -1,0 +1,8 @@
+streamlit>=1.32.0
+pymupdf>=1.24.0
+pymupdf4llm>=0.0.17
+polars>=0.20.0
+duckdb>=0.10.0
+pandas>=2.2.0
+tiktoken>=0.6.0
+pyarrow>=15.0.0
